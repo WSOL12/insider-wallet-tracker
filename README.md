@@ -6,7 +6,9 @@ A real-time wallet tracking bot for Solana that monitors specific wallets and lo
 
 - 🚀 **Real-Time Monitoring**: Helius Enhanced WebSocket for instant transaction detection (< 100ms latency)
 - 📊 **Comprehensive Swap Detection**: Detects swaps across multiple DEX platforms (Jupiter, Pump.fun, Meteora, etc.)
-- 🔔 **Telegram Alerts**: Optional Telegram notifications for swap events (configure via environment variables)
+- 🎯 **First Trade Detection**: Only sends alerts for tokens that have never been traded before (first buy or first sell)
+- 📚 **Historical Data Integration**: Uses Bitquery API to load historical trade data on startup for accurate first trade detection
+- 🔔 **Telegram Alerts**: Optional Telegram notifications for first trade events (configure via environment variables)
 - 💰 **Amount Filtering**: Set minimum SOL amount threshold to only receive alerts for significant swaps
 - 🛡️ **Error Handling**: Comprehensive error handling and logging
 - 🔄 **Automatic Reconnection**: Automatic WebSocket reconnection with fallback to polling
@@ -16,6 +18,7 @@ A real-time wallet tracking bot for Solana that monitors specific wallets and lo
 
 - Node.js 18+ and npm
 - Helius RPC API key (free tier available)
+- (Optional) Bitquery API key for historical trade data (recommended for accurate first trade detection)
 - (Optional) Telegram bot token and chat ID for alerts
 
 ## Installation
@@ -35,6 +38,7 @@ cp .env.example .env
 4. Configure your `.env` file:
    - `HELIUS_RPC_URL`: Your Helius RPC endpoint (required)
    - `TARGET_WALLETS`: Comma-separated list of wallet addresses to monitor (required)
+   - `BITQUERY_API_KEY`: (Optional) Bitquery API Bearer token for historical trade data (recommended)
    - `TELEGRAM_BOT_TOKEN`: (Optional) Telegram bot token for alerts
    - `TELEGRAM_CHAT_ID`: (Optional) Telegram chat ID for alerts
    - `MIN_ALERT_AMOUNT_SOL`: (Optional) Minimum SOL amount threshold for alerts (defaults to 0 - alerts all swaps)
@@ -47,6 +51,7 @@ cp .env.example .env
 |----------|-------------|---------|
 | `HELIUS_RPC_URL` | Helius RPC endpoint | `https://mainnet.helius-rpc.com/?api-key=YOUR_KEY` |
 | `TARGET_WALLETS` | Wallets to monitor (comma-separated) | `wallet1,wallet2,wallet3` |
+| `BITQUERY_API_KEY` | (Optional) Bitquery API Bearer token | `ory_at_...` (Get from https://graphql.bitquery.io/ide) |
 | `TELEGRAM_BOT_TOKEN` | (Optional) Telegram bot token | `your_bot_token` |
 | `TELEGRAM_CHAT_ID` | (Optional) Telegram chat ID | `your_chat_id` |
 | `MIN_ALERT_AMOUNT_SOL` | (Optional) Minimum SOL amount for alerts | `0.1` (only alert swaps ≥ 0.1 SOL) |
@@ -71,9 +76,13 @@ npm run watch
 
 ## How It Works
 
-1. **Real-Time Wallet Monitoring**: Uses Helius Enhanced WebSocket to receive instant notifications when target wallets execute transactions (< 100ms detection)
-2. **Swap Detection**: Immediately detects swaps from WebSocket notifications across multiple DEX platforms
-3. **Event Logging**: Logs all detected swap events with detailed information including:
+1. **Historical Data Loading**: On startup, fetches all tokens that have been traded before for each wallet using Bitquery API (if configured)
+2. **Real-Time Wallet Monitoring**: Uses Helius Enhanced WebSocket to receive instant notifications when target wallets execute transactions (< 100ms detection)
+3. **Swap Detection**: Immediately detects swaps from WebSocket notifications across multiple DEX platforms
+4. **First Trade Detection**: Checks if the token has been traded before:
+   - If token NOT in historical list → First trade (buy or sell) → Send Telegram alert → Add to list
+   - If token IS in historical list → Already traded → No alert
+5. **Event Logging**: Logs all detected swap events with detailed information including:
    - Wallet address
    - Token mint address
    - Swap direction (buy/sell)
@@ -81,8 +90,8 @@ npm run watch
    - Token amount
    - Transaction signature
    - Timestamp
-4. **Telegram Alerts**: (Optional) Sends notifications to Telegram when swaps are detected (only if swap amount meets the minimum threshold if configured)
-5. **Automatic Reconnection**: Automatically reconnects WebSocket on disconnect with fallback to polling
+6. **Telegram Alerts**: (Optional) Sends notifications to Telegram only for first trades (only if swap amount meets the minimum threshold if configured)
+7. **Automatic Reconnection**: Automatically reconnects WebSocket on disconnect with fallback to polling
 
 ## Supported DEX Platforms
 
@@ -95,7 +104,9 @@ The tracker detects swaps from:
 
 ## Important Notes
 
-- 📊 **Tracks both BUY and SELL swaps** - All swap directions are logged
+- 🎯 **First Trade Alerts Only** - Telegram alerts are sent only for tokens that have never been traded before (first buy or first sell)
+- 📚 **Historical Data** - If Bitquery API key is configured, the bot loads historical trade data on startup for accurate first trade detection
+- 📊 **Tracks both BUY and SELL swaps** - All swap directions are logged, but only first trades trigger alerts
 - 🔒 No wallet private key required - This is a read-only tracker
 - 🚀 Real-time monitoring with < 100ms latency
 - 📝 All swap events are logged to console with detailed information
@@ -116,6 +127,12 @@ The tracker detects swaps from:
 - Verify `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are set correctly
 - Make sure the bot has permission to send messages to the chat
 - Check that the bot token is valid
+
+### First trade detection not working
+- If `BITQUERY_API_KEY` is not set, first trade detection will only work for tokens traded after bot starts
+- Get your Bitquery API key from: https://graphql.bitquery.io/ide
+- The key should be a Bearer token (starts with `ory_at_...`)
+- Historical data loading may take 30-60 seconds on startup depending on wallet activity
 
 ## License
 

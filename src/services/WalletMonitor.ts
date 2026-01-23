@@ -374,6 +374,8 @@ export class WalletMonitor {
     if (!config.bitqueryApiKey) {
       logger.warn('⚠️  BITQUERY_API_KEY not configured. Skipping historical token data loading.');
       logger.warn('   First buy/sell detection will only work for tokens traded after bot starts.');
+      logger.warn('   To enable historical data: Add BITQUERY_API_KEY to your .env file');
+      logger.warn('   Get your API key from: https://graphql.bitquery.io/ide');
       // Initialize empty sets for all wallets
       for (const walletAddress of this.targetWallets) {
         this.historicalTokenMints.set(walletAddress, new Set());
@@ -381,12 +383,20 @@ export class WalletMonitor {
       return;
     }
     
-    const bitqueryUrl = 'https://graphql.bitquery.io';
+    // Validate API key format (Bitquery API keys are typically long strings)
+    if (config.bitqueryApiKey.length < 20) {
+      logger.warn('⚠️  BITQUERY_API_KEY appears to be invalid (too short).');
+      logger.warn('   Please verify your API key is correct.');
+    }
+    
+    // Use the correct Bitquery endpoint for Solana queries
+    const bitqueryUrl = 'https://streaming.bitquery.io/eap';
     
     for (const walletAddress of this.targetWallets) {
       try {
         logger.info(`📖 Fetching traded tokens for wallet ${walletAddress.substring(0, 8)}...`);
         
+        // Bitquery Solana query - using the exact structure from your example
         const query = `
           query GetTradedTokens {
             Solana(dataset: combined) {
@@ -414,32 +424,75 @@ export class WalletMonitor {
           }
         `;
         
+        // Use Authorization Bearer token (Bitquery uses Bearer tokens)
         const response = await fetch(bitqueryUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-API-KEY': config.bitqueryApiKey!,
+            'Authorization': `Bearer ${config.bitqueryApiKey}`,
           },
-          body: JSON.stringify({ query }),
+          body: JSON.stringify({ 
+            query,
+            variables: {}
+          }),
         });
         
         if (!response.ok) {
-          throw new Error(`Bitquery API error: ${response.status} ${response.statusText}`);
+          // Try to get error details from response
+          let errorDetails = '';
+          try {
+            const errorData = await response.json();
+            errorDetails = JSON.stringify(errorData);
+          } catch {
+            errorDetails = await response.text();
+          }
+          
+          if (response.status === 401) {
+            logger.error(`❌ Bitquery API authentication failed (401 Unauthorized)`);
+            logger.error(`   Please check your BITQUERY_API_KEY in .env file`);
+            logger.error(`   Make sure the API key is valid and has the correct permissions`);
+            logger.error(`   Get your API key from: https://graphql.bitquery.io/ide`);
+            logger.error(`   Response: ${errorDetails.substring(0, 200)}`);
+            throw new Error(`Bitquery API authentication failed: Invalid or missing API key`);
+          }
+          
+          throw new Error(`Bitquery API error: ${response.status} ${response.statusText} - ${errorDetails.substring(0, 200)}`);
         }
         
-        const data = await response.json();
+        const responseData = await response.json() as {
+          data?: {
+            Solana?: {
+              DEXTradeByTokens?: Array<{
+                Trade?: {
+                  Currency?: {
+                    MintAddress?: string;
+                    Name?: string;
+                    Symbol?: string;
+                  };
+                };
+                tokens?: string;
+                trades?: string;
+              }>;
+            };
+          };
+          errors?: Array<{ message: string }>;
+        };
         
-        if (data.errors) {
-          throw new Error(`Bitquery GraphQL errors: ${JSON.stringify(data.errors)}`);
+        if (responseData.errors) {
+          throw new Error(`Bitquery GraphQL errors: ${JSON.stringify(responseData.errors)}`);
         }
         
         const tokenMints = new Set<string>();
-        const trades = data.data?.Solana?.DEXTradeByTokens || [];
+        // GraphQL response structure: { data: { Solana: { DEXTradeByTokens: [...] } } }
+        const trades = responseData.data?.Solana?.DEXTradeByTokens || [];
+        
+        logger.debug(`   Parsing ${trades.length} trade entries from Bitquery...`);
         
         for (const trade of trades) {
           const mintAddress = trade.Trade?.Currency?.MintAddress;
           if (mintAddress && mintAddress !== WSOL_MINT) {
             tokenMints.add(mintAddress);
+            logger.debug(`     Found token: ${trade.Trade?.Currency?.Symbol || 'N/A'} (${mintAddress.substring(0, 8)}...) - ${trade.trades} trades`);
           }
         }
         
@@ -447,7 +500,8 @@ export class WalletMonitor {
         
         logger.info(
           `   ✅ Wallet ${walletAddress.substring(0, 8)}... - ` +
-          `Found ${tokenMints.size} unique tokens traded (${trades.length} entries)`
+          `Found ${tokenMints.size} unique tokens traded (${trades.length} entries) - ` +
+          `Historical list initialized and ready`
         );
       } catch (error) {
         logger.error(`Error loading historical tokens for ${walletAddress}:`, error);
@@ -693,37 +747,41 @@ export class WalletMonitor {
         logger.info(`🔄 Token transaction detected: ${swapEvent.direction} ${swapEvent.solAmount} SOL for token ${swapEvent.tokenMint.substring(0, 8)}...`);
         
         // Get historical token mints for this wallet
-        const historicalMints = this.historicalTokenMints.get(walletAddress) || new Set();
-        
-        // Check if this is a first buy or first sell
-        // First buy: token coming IN and we don't have it in historical trades
-        // First sell: token going OUT and we have it in historical trades (means we bought it before)
-        const isFirstBuy = swapEvent.direction === 'buy' && !historicalMints.has(swapEvent.tokenMint);
-        const isFirstSell = swapEvent.direction === 'sell' && historicalMints.has(swapEvent.tokenMint);
-        
-        // Add to historical set if it's a buy (new token being traded)
-        if (swapEvent.direction === 'buy' && !historicalMints.has(swapEvent.tokenMint)) {
-          historicalMints.add(swapEvent.tokenMint);
-          logger.info(`🎯 First buy detected for token ${swapEvent.tokenMint.substring(0, 8)}... by wallet ${walletAddress.substring(0, 8)}...`);
+        let historicalMints = this.historicalTokenMints.get(walletAddress);
+        if (!historicalMints) {
+          // This shouldn't happen if historical data loaded correctly, but handle it
+          logger.warn(`⚠️  No historical data found for wallet ${walletAddress.substring(0, 8)}... - initializing empty set`);
+          historicalMints = new Set();
+          this.historicalTokenMints.set(walletAddress, historicalMints);
         }
         
-        if (isFirstSell) {
-          logger.info(`🎯 First sell detected for token ${swapEvent.tokenMint.substring(0, 8)}... by wallet ${walletAddress.substring(0, 8)}...`);
-        }
+        // Check if this is a first trade (either buy or sell)
+        // If token is NOT in historical list → First trade → Send alert and add to list
+        // If token IS in historical list → Already traded before → Don't send alert
+        const tokenExists = historicalMints.has(swapEvent.tokenMint);
+        const isFirstTrade = !tokenExists;
         
         // Check if swap amount meets the minimum alert threshold
         const minAlertAmount = config.minAlertAmountSol;
-        if (swapEvent.solAmount >= minAlertAmount) {
-          // Only send Telegram alert for first buys or first sells
-          if (isFirstBuy) {
-            this.telegramAlert.sendFirstBuyAlert(swapEvent);
-          } else if (isFirstSell) {
-            this.telegramAlert.sendFirstSellAlert(swapEvent);
+        
+        if (isFirstTrade) {
+          // First time trading this token (either buy or sell) - add to historical list
+          historicalMints.add(swapEvent.tokenMint);
+          logger.info(`🎯 First ${swapEvent.direction} detected for token ${swapEvent.tokenMint.substring(0, 8)}... by wallet ${walletAddress.substring(0, 8)}... (Historical list size: ${historicalMints.size})`);
+          
+          // Only send Telegram alert if amount meets threshold
+          if (swapEvent.solAmount >= minAlertAmount) {
+            if (swapEvent.direction === 'buy') {
+              this.telegramAlert.sendFirstBuyAlert(swapEvent);
+            } else {
+              this.telegramAlert.sendFirstSellAlert(swapEvent);
+            }
           } else {
-            logger.debug(`⏭️  Skipping Telegram alert: not a first buy/sell (token already traded before)`);
+            logger.debug(`⏭️  Skipping alert: swap amount ${swapEvent.solAmount.toFixed(6)} SOL is below threshold ${minAlertAmount} SOL`);
           }
         } else {
-          logger.debug(`⏭️  Skipping alert: swap amount ${swapEvent.solAmount.toFixed(6)} SOL is below threshold ${minAlertAmount} SOL`);
+          // Token already traded before - NO ALERT (this should be the case for most swaps)
+          logger.info(`⏭️  Token ${swapEvent.tokenMint.substring(0, 8)}... already in historical list (${historicalMints.size} tokens) - NO ALERT`);
         }
         
         // Call swap event handler
